@@ -21,7 +21,8 @@ const xlsx = require('xlsx');
 // From pod_generator.py POD_COLUMN_ALIASES; 体积 added (the Python module only
 // used volume as a merge hint, but the 3.1 import needs it as a real column).
 const COLUMN_ALIASES = {
-  '派送目的地': ['派送目的地', '收件人邮编*', '仓库代码'],
+  // 目的仓 = the consolidated smartsheet (SG出库计划) name for the route column
+  '派送目的地': ['派送目的地', '收件人邮编*', '仓库代码', '目的仓'],
   '重量': ['重量', '实际重量', '实际重量(KG)'],
   '箱数/件数': ['箱数/件数', '件数*', '件数', '箱数'],
   '体积': ['体积', '材积', '立方', 'CBM'],
@@ -29,6 +30,12 @@ const COLUMN_ALIASES = {
   'PO#': ['PO#', 'PO', 'REFERENCE ID'],
   '板数': ['板数', '托盘数', '托盘', 'PLTS', 'PALLETS'],
   '派送方式': ['派送方式', 'METHOD'],
+  // Smartsheet-only columns: 柜号 identifies the container per row (the sheet
+  // holds MANY containers), ISA号码 marks split-appointment (PART) rows.
+  // Deliberately NO '预约号' alias here — classic per-waybill plans use that
+  // header, and mapping it would drag them into the PART dedupe.
+  '柜号': ['柜号/AWB', '柜号', '货柜号', '集装箱号'],
+  'ISA号码': ['ISA号码'],
 };
 
 // Columns that must be present for a sheet/header row to qualify
@@ -161,12 +168,33 @@ function isUpsRow(record) {
   return false;
 }
 
+/** Container match tolerant of split-suffix / truncation / decoration:
+ *  exact; one extra trailing [A-Z0-9] (拆柜 …A/…B); or the awb appearing as a
+ *  bounded token inside a decorated cell ('MATU4591930-10P', '… (40HQ)'). */
+const awbRegexCache = new Map(); // called per data row — compile once per awb
+function awbMatches(cellValue, awb) {
+  const cell = String(cellValue ?? '').trim().toUpperCase();
+  const want = String(awb ?? '').trim().toUpperCase();
+  if (!cell || !want) return false;
+  if (cell === want) return true;
+  let re = awbRegexCache.get(want);
+  if (!re) {
+    const esc = want.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // never trust --awb as regex
+    re = new RegExp(`(?<![A-Z0-9])${esc}[A-Z0-9]?(?![A-Z0-9])`);
+    awbRegexCache.set(want, re);
+  }
+  return re.test(cell);
+}
+
 /**
- * Reads the unloading plan and returns { sheetName, headerRow, records } with
- * canonical column names, rows without a destination dropped.
+ * Reads the unloading plan and returns { sheetName, headerRow, records,
+ * containers } with canonical column names, rows without a destination
+ * dropped. When the sheet carries a 柜号 column (consolidated smartsheet),
+ * `awb` filters the records to that container — the caller must pass it,
+ * since importing every container's rows as one AWB would be wrong.
  * Throws when no usable sheet/header can be found.
  */
-function loadPlan(filepath, { sheetName = null, headerRow = null } = {}) {
+function loadPlan(filepath, { sheetName = null, headerRow = null, awb = null } = {}) {
   const wb = xlsx.readFile(filepath);
   const lookup = buildLookup();
 
@@ -200,7 +228,11 @@ function loadPlan(filepath, { sheetName = null, headerRow = null } = {}) {
     }
   }
 
+  const hasContainerCol = colCanonical.includes('柜号');
+  const containers = new Set();
   const records = [];
+  let droppedByAwb = 0;
+  let lastContainer = null; // typed-once pattern: container only on the first row
   for (let r = headerRow + 1; r < matrix.length; r++) {
     const row = matrix[r];
     if (!row) continue;
@@ -210,24 +242,78 @@ function loadPlan(filepath, { sheetName = null, headerRow = null } = {}) {
     }
     const dest = rec['派送目的地'];
     if (dest === undefined || dest === null || String(dest).trim() === '') continue;
+    if (hasContainerCol) {
+      let cell = String(rec['柜号'] ?? '').trim();
+      if (!cell && lastContainer) {           // blank cell inherits the row above
+        cell = lastContainer;
+        rec['柜号'] = lastContainer;
+      } else if (cell) {
+        lastContainer = cell;
+      }
+      if (cell) containers.add(cell.toUpperCase());
+      if (awb && !awbMatches(cell, awb)) { droppedByAwb++; continue; }
+    }
     records.push(rec);
   }
 
-  return { sheetName, headerRow, records };
+  if (hasContainerCol && !awb) {
+    throw new Error(
+      '该表含多个柜号（consolidated smartsheet）。必须用 --awb 指定要导入的柜号。' +
+      `表内柜号: ${[...containers].sort().join(', ') || '(none)'}`);
+  }
+
+  return { sheetName, headerRow, records, droppedByAwb,
+           containers: [...containers].sort() };
 }
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
 /**
+ * Split-appointment (PART) rows in the consolidated smartsheet repeat the
+ * ROUTE TOTAL in 箱数 on every part row (e.g. YEG1 PART1-10板 / PART2-6板
+ * both say 箱数=312). Summing them would double-count, so rows that carry an
+ * ISA号码 collapse to ONE counted row per (dest, 箱数) value; rows with
+ * DIFFERENT 箱数 for the same dest still sum (genuine separate lots).
+ * Classic per-waybill plans have no ISA号码 column and are untouched.
+ * Returns { rows, notes } — notes describe what was collapsed.
+ */
+function dedupeSplitAppointmentRows(records) {
+  const seen = new Set();
+  const notes = [];
+  const rows = [];
+  for (const rec of records) {
+    const isa = String(rec['ISA号码'] ?? '').trim();
+    // Only smartsheet rows qualify: they carry BOTH a 柜号 and an ISA号码.
+    // Classic per-waybill plans (no 柜号 column / no ISA号码 header) are
+    // never touched, so their per-shipment rows keep summing exactly as
+    // before. Genuinely distinct same-dest lots with coincidentally equal
+    // 箱数 would collapse too — that is why every collapse is printed as a
+    // NOTICE for the operator to review.
+    if (isa && rec['柜号'] !== undefined) {
+      const key = `${normalizeDestination(rec['派送目的地'])}|${rec['箱数/件数']}`;
+      if (seen.has(key)) {
+        notes.push(`拆约 PART 行去重: ${key.replace('|', ' 箱数=')} (板数 ${rec['板数'] ?? '?'}, ISA ${isa})`);
+        continue;
+      }
+      seen.add(key);
+    }
+    rows.push(rec);
+  }
+  return { rows, notes };
+}
+
+/**
  * Groups parsed records by normalized destination and sums quantities.
- * Returns { aggregates: {dest: {boxes, weight, volume, rows}}, totals, upsRows }.
+ * Returns { aggregates: {dest: {boxes, weight, volume, rows}}, totals,
+ * upsRows, dedupNotes }.
  */
 function aggregateByDestination(records) {
+  const { rows: counted, notes: dedupNotes } = dedupeSplitAppointmentRows(records);
   const aggregates = {};
   const totals = { boxes: 0, weight: 0, volume: 0, rows: 0 };
-  const upsRows = records.filter(isUpsRow);
+  const upsRows = counted.filter(isUpsRow);
 
-  for (const rec of records) {
+  for (const rec of counted) {
     const dest = normalizeDestination(rec['派送目的地']);
     const a = (aggregates[dest] = aggregates[dest] || { boxes: 0, weight: 0, volume: 0, rows: 0 });
     a.boxes += Number(rec['箱数/件数']) || 0;
@@ -247,7 +333,7 @@ function aggregateByDestination(records) {
   totals.weight = round2(totals.weight);
   totals.volume = round2(totals.volume);
 
-  return { aggregates, totals, upsRows };
+  return { aggregates, totals, upsRows, dedupNotes };
 }
 
 module.exports = {
@@ -259,6 +345,8 @@ module.exports = {
   selectSheet,
   fillVerticalMerges,
   isUpsRow,
+  awbMatches,
+  dedupeSplitAppointmentRows,
   loadPlan,
   aggregateByDestination,
 };

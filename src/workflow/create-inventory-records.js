@@ -68,13 +68,23 @@ async function main() {
 
   // ---- Parse + aggregate ---------------------------------------------------
   console.log(`Parsing: ${path.resolve(file)}`);
-  const plan = loadPlan(file, { sheetName: args.sheet || null });
+  const plan = loadPlan(file, { sheetName: args.sheet || null, awb });
   console.log(`Sheet: "${plan.sheetName}" (header row ${plan.headerRow + 1}), data rows: ${plan.records.length}`);
+  if (plan.droppedByAwb) {
+    console.log(`[NOTICE] 柜号过滤: 保留 ${plan.records.length} 行 / 排除 ${plan.droppedByAwb} 行（其他柜号）`);
+  }
+  if (plan.containers && plan.containers.length && !plan.records.length) {
+    fail(`柜号 ${awb} 在该表中没有数据行。表内柜号: ${plan.containers.join(', ')}`);
+  }
 
-  const { aggregates, totals, upsRows } = aggregateByDestination(plan.records);
+  const { aggregates, totals, upsRows, dedupNotes } = aggregateByDestination(plan.records);
   const dests = Object.keys(aggregates).sort();
   if (!dests.length) fail('No destination rows found in the plan.');
 
+  if (dedupNotes && dedupNotes.length) {
+    console.log(`\n[NOTICE] ${dedupNotes.length} 拆约(PART)重复行已按 (目的仓,箱数) 去重，箱数只计一次：`);
+    for (const n of dedupNotes) console.log(`  - ${n}`);
+  }
   if (upsRows.length) {
     console.log(`\n[NOTICE] ${upsRows.length} row(s) look like UPS/courier shipments ` +
       `(keyword or 1Z tracking code). They ARE included in the sums below — ` +

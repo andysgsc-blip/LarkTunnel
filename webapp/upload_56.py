@@ -25,14 +25,24 @@ Delivery-plan interlink (出库计划互联)
 3.1 实际板数 reconciliation (板数校验 + 回写)
   * Each uploaded row is matched to its 3.1 inventory row by
     柜号+路线+仓库供应商; the file's pallet count is written into the TEXT
-    column 实际板数. Statuses: fill (empty), update (existing is a plain
-    number and differs), same, keep (existing is non-numeric human text —
-    NEVER overwritten), conflict (two rows target one 3.1 record with
-    different values — both refused), dup (same value, merged to one write).
-  * GUARD: if |file pallets − 预计板数| > PALLET_DIFF_BLOCK the row is
-    BLOCKED, and the block poisons its whole ISA group — a grouped 预约号
-    covering several containers must not be created via a sibling row.
-    Blocked rows write nothing: no 5.6 create, no trip, no pallet write.
+    column 实际板数. Rows resolving to the SAME 3.1 record form a group:
+    split appointments (PART1/PART2 — different ISA, same 柜号+路线) SUM,
+    same-ISA duplicates count once, and a same-ISA mismatch refuses the
+    whole group as 'conflict'. Statuses: fill (empty), update (existing is
+    a plain differing number), same, keep (non-numeric human text — NEVER
+    overwritten), conflict, dup (sibling of the group's writer row).
+  * GUARD: if |group total − 预计板数| > PALLET_DIFF_BLOCK the group is
+    BLOCKED and poisons every involved ISA — a grouped 预约号 covering
+    several containers must not be created via a sibling row. Blocked rows
+    write nothing: no 5.6 create, no trip, no pallet write.
+
+Ownership guard (合并版出库计划)
+  * The consolidated smartsheet mixes every warehouse's CONTAINERS in one
+    sheet, and a container's routes span regions (a BESTAR container serves
+    YEG/YVR too — route prefixes must NOT gate anything). The guard is 3.1
+    ownership instead: a row whose 柜号+路线 exists in 3.1 only under a
+    DIFFERENT 仓库供应商 is blocked, so its appointment can never be created
+    under the wrong 预约账号.
 
 `plan()` performs only READS. `commit()` is the sole writer (create records).
 """
@@ -83,6 +93,17 @@ F31 = {"awb": "柜号/AWB", "warehouse": "仓库供应商", "route": "目的地�
 
 # 文件板数与 3.1 预计板数（公式列）差距超过该值 → 拦截该行上传并报错。
 PALLET_DIFF_BLOCK = 3
+
+# NOTE: 3.1's 仓库供应商 is the container's OPERATING warehouse and its routes
+# span regions (a BESTAR container serves YEG/YVR too — confirmed live
+# 2026-08-01), so route prefixes must never gate uploads. Ownership is the
+# guard; warehouses booking under the same 5.x plan table (CAL-5505≈BESTAR,
+# per PLAN_TABLES) are one owner.
+def _same_owner(a, b):
+    a, b = (a or "").strip(), (b or "").strip()
+    if not a or not b:
+        return True   # blank 3.1 仓库供应商 cannot prove foreign ownership
+    return PLAN_TABLES.get(a, a) == PLAN_TABLES.get(b, b)
 
 
 def fmt_time(appt):
@@ -185,96 +206,185 @@ def _fmt_n(x):
     return str(int(x)) if float(x).is_integer() else ("%g" % x)
 
 
-def _find_31(awb, route, warehouse):
-    """3.1 rows for 柜号+路线+仓库. Exact 柜号 first; fall back to a contains
-    search tightened to prefix matches (拆柜后缀 …A/…B). READ."""
+def _search_31(awb_op, awb, route):
+    """One Feishu search: 3.1 rows for 柜号(op)+路线, ALL warehouses. READ."""
     base, t31 = _base(), _t31()
-
-    def search(op):
-        conds = [
-            {"field_name": F31["awb"], "operator": op, "value": [awb]},
-            {"field_name": F31["warehouse"], "operator": "is", "value": [warehouse]},
-            {"field_name": F31["route"], "operator": "is", "value": [route]},
-        ]
-        return lark._api(
-            "POST", f"/open-apis/bitable/v1/apps/{base}/tables/{t31}/records/search",
-            payload={"filter": {"conjunction": "and", "conditions": conds},
-                     "field_names": [F31["awb"], F31["actual"], F31["estimated"]],
-                     "automatic_fields": False},
-            query={"page_size": 10},
-        ).get("items", [])
-
-    hits = search("is")
-    if not hits:
-        # 拆柜/截断后缀 = 恰好多 1 个字符（…A/…B 或补回的第 8 位数字）。收紧到
-        # 该模式，避免把「MATU…/ZCSU…」这类合并柜号行误当成本柜号的行。
-        pat = re.compile(re.escape(awb) + r"[A-Z0-9]")
-        hits = [h for h in search("contains")
-                if pat.fullmatch(_flat_text((h.get("fields") or {}).get(F31["awb"])))]
-    return hits
+    return lark._api(
+        "POST", f"/open-apis/bitable/v1/apps/{base}/tables/{t31}/records/search",
+        payload={"filter": {"conjunction": "and", "conditions": [
+            {"field_name": F31["awb"], "operator": awb_op, "value": [awb]},
+            {"field_name": F31["route"], "operator": "is", "value": [route]}]},
+            "field_names": [F31["awb"], F31["warehouse"],
+                            F31["actual"], F31["estimated"]],
+            "automatic_fields": False},
+        query={"page_size": 20},
+    ).get("items", [])
 
 
-def _pallet_plan(rec, warehouse, cache):
-    """READ-ONLY decision for one record's 3.1 实际板数:
-    fill / update / same / blocked (diff>PALLET_DIFF_BLOCK) / nomatch /
-    ambiguous / nofile. `blocked` stops the whole row's upload."""
+def _resolve_31(awb, route, warehouse):
+    """-> (rows, wrong_whs): the selected warehouse's own 3.1 rows for
+    柜号+路线, or the foreign warehouses that own them. Searches are unscoped
+    and partitioned client-side (the response carries 仓库供应商), so the
+    whole resolution costs 1 request, or 2 when the 拆柜-suffix fallback runs.
+    READ."""
+    def _wh(h):
+        return _flat_text((h.get("fields") or {}).get(F31["warehouse"]))
+
+    def _mine(rows):
+        return [h for h in rows if _same_owner(_wh(h), warehouse)]
+
+    hits = _search_31("is", awb, route)
+    own = _mine(hits)
+    if own:
+        return own, None
+    # my row may be a 拆柜/截断 variant (exactly ONE extra trailing char,
+    # …A/…B or the restored 8th digit) even when the exact 柜号 exists under
+    # another warehouse. The tight fullmatch also keeps combined cells like
+    # 「MATU…/ZCSU…」 from masquerading as this container's row.
+    pat = re.compile(re.escape(awb) + r"[A-Z0-9]")
+    extra = [h for h in _search_31("contains", awb, route)
+             if pat.fullmatch(_flat_text((h.get("fields") or {}).get(F31["awb"])))]
+    own = _mine(extra)
+    if own:
+        return own, None
+    seen = {h.get("record_id") for h in hits}
+    foreign = hits + [h for h in extra if h.get("record_id") not in seen]
+    if foreign:
+        return [], sorted({_wh(h) or "?" for h in foreign})
+    return [], None
+
+
+def _pallet_probe(rec, warehouse, cache):
+    """Per-row 3.1 match for the pallet reconciliation AND the ownership
+    guard. Terminal pallet statuses (nofile / nomatch / ambiguous) are decided
+    here; matched rows carry raw numbers and are judged per 3.1-record GROUP
+    in _pallet_groups(). When the 柜号+路线 exists in 3.1 only under a
+    DIFFERENT 仓库供应商, `wrong_warehouse` is set — plan() blocks the row so
+    an appointment can never be created under the wrong account."""
     awb = str(rec.get("awb") or "").strip()
     route = str(rec.get("route") or "").strip()
-    raw = rec.get("pallets")
     out = {"status": None, "note": None}
+
+    raw = rec.get("pallets")
+    pnum = None
     if raw is None or str(raw).strip() == "":
         out.update(status="nofile", note="文件无板数")
-        return out
-    try:
-        pnum = float(raw)
-    except (TypeError, ValueError):
-        out.update(status="nofile", note=f"板数「{raw}」非数字")
-        return out
-    if not math.isfinite(pnum):   # NaN/inf would slip past the diff guard
-        out.update(status="nofile", note=f"板数「{raw}」不是有效数字")
-        return out
-    out["value"] = _fmt_n(pnum)
+    else:
+        try:
+            pnum = float(raw)
+        except (TypeError, ValueError):
+            out.update(status="nofile", note=f"板数「{raw}」非数字")
+        else:
+            if not math.isfinite(pnum):   # NaN/inf would slip past the guard
+                out.update(status="nofile", note=f"板数「{raw}」不是有效数字")
+                pnum = None
+    if pnum is not None:
+        out["value"] = _fmt_n(pnum)
+        out["pnum"] = pnum
+
     if not awb or not route:
-        out.update(status="nomatch", note="缺柜号/路线，无法匹配 3.1")
+        if out["status"] is None:
+            out.update(status="nomatch", note="缺柜号/路线，无法匹配 3.1")
         return out
 
     key = (awb, route)
-    if key not in cache:
-        cache[key] = _find_31(awb, route, warehouse)
-    rows = cache[key]
+    if key not in cache:   # warehouse is constant per plan(), so the resolved
+        cache[key] = _resolve_31(awb, route, warehouse)   # verdict is cacheable
+    rows, wrong = cache[key]
+
+    if wrong:
+        out["wrong_warehouse"] = wrong
+        if out["status"] is None:
+            out["status"] = "nomatch"
+        out["note"] = f"3.1 中该柜号+路线属于仓库「{'/'.join(wrong)}」，非所选仓库"
+        return out
     if not rows:
-        out.update(status="nomatch", note="3.1 无匹配行")
+        if out["status"] is None:
+            out.update(status="nomatch", note="3.1 无匹配行")
         return out
     if len(rows) > 1:
-        out.update(status="ambiguous", note=f"3.1 匹配 {len(rows)} 行，请手动处理")
+        if out["status"] is None:
+            out.update(status="ambiguous", note=f"3.1 匹配 {len(rows)} 行，请手动处理")
         return out
 
     f = rows[0].get("fields") or {}
-    est = _num_of(f.get(F31["estimated"]))
-    existing = _flat_text(f.get(F31["actual"]))
-    out.update(record_id=rows[0]["record_id"], estimated=est,
-               existing=existing or None)
-    if est is not None and abs(pnum - est) > PALLET_DIFF_BLOCK:
-        out.update(status="blocked", blocked=True,
-                   note=(f"板数差异过大：文件 {_fmt_n(pnum)} vs 预计板数 "
-                         f"{_fmt_n(est)}（差 {_fmt_n(abs(pnum - est))} > "
-                         f"{PALLET_DIFF_BLOCK}），已阻止上传"))
-        return out
-    if not existing:
-        out.update(status="fill")
-    else:
-        old = _num_of(existing)
-        if (old is not None and old == pnum) or existing == out["value"]:
-            out.update(status="same", note="与现值一致")
-        elif re.fullmatch(r"\d+(?:\.\d+)?", existing):
-            out.update(status="update", note=f"原值 {existing} → {out['value']}")
-        else:
-            # non-numeric human annotation (e.g. "13P-9") — never clobber it
-            out.update(status="keep",
-                       note=f"已有人工值「{existing}」，未覆盖（文件板数 {out['value']}）")
-    if est is None and out["status"] in ("fill", "update"):
-        out["note"] = ((out.get("note") or "") + "（预计板数为空，未校验差异）").strip()
+    out.update(record_id=rows[0]["record_id"],
+               estimated=_num_of(f.get(F31["estimated"])),
+               existing=_flat_text(f.get(F31["actual"])) or None)
     return out
+
+
+def _pallet_groups(records, plans):
+    """Judge matched rows per 3.1 record. Split appointments (PART1/PART2 —
+    same 柜号+路线, different ISA) are SUMMED: the group total is what 实际板数
+    means and what the diff guard compares against 预计板数; judging per row
+    would spuriously block every split. Same-ISA duplicate rows count once;
+    a same-ISA pallet mismatch poisons the group as 'conflict' (no write).
+    The group's first row carries the write; siblings become 'dup'.
+    Returns blocked_isas: {isa: awb} for every ISA in a diff-blocked group."""
+    blocked_isas = {}
+    groups = {}
+    for rec, p in zip(records, plans):
+        if p and p.get("record_id") and "pnum" in p:
+            isa = str(rec.get("isa") or "").strip()
+            groups.setdefault(p["record_id"], []).append((isa, p, rec))
+
+    for rows in groups.values():
+        by_isa, conflict = {}, False
+        for isa, p, _r in rows:
+            vals = by_isa.setdefault(isa, set())
+            vals.add(p["pnum"])
+            if len(vals) > 1:
+                conflict = True
+        if conflict:
+            pairs = sorted(f"ISA{isa}:{'/'.join(_fmt_n(v) for v in sorted(vs))}"
+                           for isa, vs in by_isa.items() if len(vs) > 1)
+            for _isa, p, _r in rows:
+                p.update(status="conflict",
+                         note=(f"同一 3.1 行板数不一致（{'; '.join(pairs)}），"
+                               f"均未写入，请人工处理"))
+            continue
+
+        total = sum(next(iter(vs)) for vs in by_isa.values())
+        value = _fmt_n(total)
+        multi = len(by_isa) > 1
+        breakdown = "+".join(_fmt_n(next(iter(vs))) for vs in by_isa.values())
+        first_p = rows[0][1]
+        est = first_p.get("estimated")
+
+        if est is not None and abs(total - est) > PALLET_DIFF_BLOCK:
+            note = (f"板数差异过大：文件{'合计 ' if multi else ' '}{value}"
+                    + (f"（{breakdown}）" if multi else "")
+                    + f" vs 预计板数 {_fmt_n(est)}（差 {_fmt_n(abs(total - est))}"
+                      f" > {PALLET_DIFF_BLOCK}），已阻止上传")
+            for isa, p, r in rows:
+                p.update(status="blocked", note=note, value=value)
+                if isa and isa not in blocked_isas:
+                    blocked_isas[isa] = str(r.get("awb") or "?")
+            continue
+
+        existing = first_p.get("existing")
+        extra = f"多预约合计 {breakdown} = {value}" if multi else None
+        if not existing:
+            status, note = "fill", extra
+        else:
+            old = _num_of(existing)
+            if old is not None and old == total:
+                status, note = "same", "与现值一致"
+            elif re.fullmatch(r"\d+(?:\.\d+)?", existing):
+                status = "update"
+                note = f"原值 {existing} → {value}" + (f"（{extra}）" if extra else "")
+            else:
+                # non-numeric human annotation (e.g. "13P-9") — never clobber
+                status = "keep"
+                note = f"已有人工值「{existing}」，未覆盖（文件板数 {value}）"
+        if est is None and status in ("fill", "update"):
+            note = ((note or "") + "（预计板数为空，未校验差异）").strip()
+        first_p.update(status=status, note=note, value=value)
+        for _isa, p, _r in rows[1:]:
+            p.update(status="dup", value=value,
+                     note="并入同行合计" + (f"（{extra}）" if extra else ""))
+    return blocked_isas
 
 
 def plan(records, warehouse):
@@ -300,20 +410,28 @@ def plan(records, warehouse):
     trip_planned = set()  # ISAs whose trip (new or backfill) is already planned
     p_cache = {}          # (awb, route) -> 3.1 rows, shared across the batch
 
-    # Pass 1 — pallet reconciliation per row (READ). Skipped when the account
-    # is invalid: every row blocks on the account anyway, and an empty/unknown
-    # warehouse would make the 3.1 search meaningless. A diff-blocked row
-    # poisons its WHOLE ISA group — a grouped 预约号 covers several containers
-    # and must not be created via a sibling row behind the block.
+    # Pass 1 — pallet reconciliation (READ). Per-row 3.1 matching, then a
+    # per-3.1-record GROUP judgement (PART split appointments sum; the diff
+    # guard compares the group total). Skipped when the account is invalid:
+    # every row blocks on the account anyway. A diff-blocked group poisons
+    # every involved ISA — a grouped 预约号 covers several containers and
+    # must not be created via a sibling row behind the block.
     pallet_plans = []
-    blocked_isas = {}  # isa -> awb of the row that tripped the guard
+    foreign_isas = {}  # isa -> (awb, warehouses) of a wrong-warehouse row
     for r in records:
         isa = str(r.get("isa") or "").strip()
-        p = (_pallet_plan(r, wh_raw, p_cache)
-             if isa.isdigit() and not acc_reason else None)
+        # probe only rows that can act: valid ISA + account, and a route that
+        # passes the 5.6 gate (an off-options route blocks regardless, so its
+        # probe would spend API requests to learn nothing actionable)
+        p = (_pallet_probe(r, wh_raw, p_cache)
+             if isa.isdigit() and not acc_reason
+             and str(r.get("route") or "").strip() in valid_dests else None)
         pallet_plans.append(p)
-        if p and p.get("blocked") and isa not in blocked_isas:
-            blocked_isas[isa] = str(r.get("awb") or "?")
+        # a foreign container poisons its whole ISA group, exactly like the
+        # diff guard: the appointment must not be created via a sibling row
+        if p and p.get("wrong_warehouse") and isa not in foreign_isas:
+            foreign_isas[isa] = (str(r.get("awb") or "?"), p["wrong_warehouse"])
+    blocked_isas = _pallet_groups(records, pallet_plans)
 
     items = []
     for r, pallet in zip(records, pallet_plans):
@@ -330,14 +448,22 @@ def plan(records, warehouse):
             it["pallet"] = pallet
         if not isa.isdigit():
             it["action"], it["reason"] = "block", "无有效预约号(ISA)"
-        elif isa in blocked_isas:
-            # 文件板数 vs 3.1 预计板数 差距超限 -> 整组拦截（不建预约/不建
-            # 出库计划/不写实际板数），包括同预约号下未超限的兄弟行
-            if pallet and pallet.get("blocked"):
-                reason = pallet["note"]
-            else:
+        elif isa in blocked_isas or isa in foreign_isas:
+            # poisoned ISA group — one row tripped the diff guard or belongs
+            # to another warehouse. Decided BEFORE the exists/skip branches:
+            # the shared appointment must not be created, nor trips backfilled
+            # or pallets written, via ANY row of the group.
+            p = pallet or {}
+            if p.get("status") == "blocked" or p.get("wrong_warehouse"):
+                reason = p.get("note") or "已拦截"          # this row tripped it
+            elif isa in blocked_isas:
                 reason = (f"同预约号(ISA)下柜号 {blocked_isas[isa]} 板数差异"
                           f"超限，整组已阻止上传")
+            else:
+                f_awb, whs = foreign_isas[isa]
+                reason = f"同预约号(ISA)下柜号 {f_awb} 属于仓库「{'/'.join(whs)}」"
+            if isa in foreign_isas:
+                reason += "，已拦截（请核对仓库供应商后再上传）"
             if ex:
                 it["exists"] = True
                 reason += "（该预约已存在，本次不补建出库计划、不更新板数）"
@@ -359,8 +485,10 @@ def plan(records, warehouse):
             it["action"], it["reason"] = "block", acc_reason
         else:
             it["action"] = "create"
-            it["fields"] = {"ISA": int(isa), "目的地": route,
-                            "预约账号": account, "复制时间列": t}
+            fields = {"ISA": int(isa), "目的地": route, "预约账号": account}
+            if t is not None:   # date-only 派送时间 has no HH:MM — omit, the
+                fields["复制时间列"] = t   # API rejects null field values
+            it["fields"] = fields
             planned.add(isa)
             if plan_table:
                 it["trip"] = {"do": "create", "table": plan_table}
@@ -368,26 +496,6 @@ def plan(records, warehouse):
             else:
                 it["trip"] = {"do": "none", "note": "该供应商无对应出库计划表"}
         items.append(it)
-
-    # Cross-row consistency: rows that resolve to the SAME 3.1 record must
-    # agree on the pallet value. Conflicts are refused HERE, at plan time —
-    # before anything is written; identical duplicates merge into one write.
-    by_rid = {}
-    for it in items:
-        p = it.get("pallet") or {}
-        if (it["action"] != "block" and p.get("status") in ("fill", "update")
-                and p.get("record_id")):
-            by_rid.setdefault(p["record_id"], []).append(p)
-    for ps in by_rid.values():
-        vals = sorted({p["value"] for p in ps})
-        if len(vals) > 1:
-            for p in ps:
-                p.update(status="conflict",
-                         note=(f"同批对同一 3.1 行给出不同板数（{' / '.join(vals)}），"
-                               f"均未写入，请人工处理"))
-        else:
-            for p in ps[1:]:
-                p.update(status="dup", note="同批重复（同值），合并为一次写入")
 
     summary = {"create": 0, "skip": 0, "block": 0, "exists": 0,
                "trip_create": 0, "trip_backfill": 0,
@@ -519,35 +627,28 @@ def _commit_trips(result):
 
 
 def _commit_pallets(result):
-    """batch_update 3.1 实际板数 for the planned fill/update rows. Never touched:
-    blocked rows, conflict/dup/keep/same rows (plan() marks those), rows whose
-    own 5.6 create failed in this commit, and rows without a 3.1 match."""
-    jobs, primary, dups = [], {}, []
+    """batch_update 3.1 实际板数, one write per 3.1-record GROUP. A group's
+    value lives on its writer row (status fill/update, set by _pallet_groups);
+    the group WRITES when ANY of its rows survived planning — writer or 'dup'
+    sibling with a successful/skipped action — so file row order cannot lose
+    a write when only the writer's own row was blocked (e.g. its ISA poisoned
+    by a different group). Never touched: fully-blocked groups, conflict/
+    keep/same groups, rows whose 5.6 create failed, rows without a 3.1 match."""
+    groups = {}   # record_id -> {"writer": p, "ok": bool, "rows": [p, ...]}
     for it in result["items"]:
         p = it.get("pallet") or {}
-        if it.get("action") == "block" or p.get("status") not in ("fill", "update"):
-            continue
-        if it.get("action") == "create" and not it.get("record_id"):
-            continue  # its 5.6 create failed — a rejected row must write nothing
         rid = p.get("record_id")
-        if not rid:
+        if not rid or p.get("status") not in ("fill", "update", "dup"):
             continue
-        prim = primary.get(rid)
-        if prim is not None:
-            if p.get("value") == prim.get("value"):
-                dups.append((p, prim))  # mirror the primary's outcome later
-            else:
-                # plan() refuses conflicts before commit; if one still appears,
-                # withdraw BOTH sides — never write an arbitrary winner
-                if prim in jobs:
-                    jobs.remove(prim)
-                for q in (prim, p):
-                    q["committed"] = False
-                    q["error"] = "同批对同一 3.1 行板数冲突，均未写入"
-            continue
-        primary[rid] = p
-        jobs.append(p)
+        g = groups.setdefault(rid, {"writer": None, "ok": False, "rows": []})
+        g["rows"].append(p)
+        if p.get("status") in ("fill", "update"):
+            g["writer"] = p
+        if (it.get("action") == "skip"
+                or (it.get("action") == "create" and it.get("record_id"))):
+            g["ok"] = True
 
+    jobs = [g["writer"] for g in groups.values() if g["writer"] and g["ok"]]
     if jobs:
         base, t31 = _base(), _t31()
         payload = [{"record_id": p["record_id"],
@@ -567,7 +668,13 @@ def _commit_pallets(result):
             for p in jobs:
                 p["committed"] = False
                 p["error"] = str(e)
-    for p, prim in dups:
-        p["committed"] = prim.get("committed")
-        if prim.get("error"):
-            p["error"] = prim["error"]
+    # mirror the writer's outcome onto its dup siblings
+    for g in groups.values():
+        w = g["writer"]
+        if not w or "committed" not in w:
+            continue
+        for p in g["rows"]:   # every non-writer row here is a dup by construction
+            if p is not w:
+                p["committed"] = w["committed"]
+                if w.get("error"):
+                    p["error"] = w["error"]

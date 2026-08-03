@@ -50,10 +50,15 @@ HEADER_ALIASES = {
     # 出库计划 sheets. Longest-alias-wins keeps 仓库供应商 on `warehouse`.
     "route": ["目的地路线", "派送目的地", "派送仓点", "派送仓库", "仓库代码",
               "目的地", "目的仓", "路线", "仓点", "仓库", "目的仓库", "destination", "dest"],
-    "appointment": ["预约时间", "预约日期", "预约", "时间", "appointmenttime", "appointment"],
+    # 派送时间 is the smartsheet (SG出库计划) name for the appointment column.
+    # 创建时间/最后编辑时间 are export metadata — never appointment sources; they
+    # only contain "时间" so the explicit longer aliases here win the column.
+    "appointment": ["预约时间", "预约日期", "派送时间", "预约", "时间",
+                    "appointmenttime", "appointment"],
     # 预约号 IS the ISA (per operator). Longer than the 预约 appointment alias,
     # so longest-match keeps the two columns apart.
-    "isa": ["isa", "isa号", "isa#", "isanumber", "isano", "预约号", "预约编号", "预约单号"],
+    "isa": ["isa号码", "isa", "isa号", "isa#", "isanumber", "isano",
+            "预约号", "预约编号", "预约单号"],
 }
 
 # ---------------------------------------------------------------------------
@@ -71,6 +76,9 @@ RE_BATCH_A = re.compile(r"\b([A-Z]{2,5}-[A-Z]{2}\d{4,}[A-Z]?)\b")   # KQ-US26058
 RE_BATCH_B = re.compile(r"\b(\d{4}-[A-Z]{2,3}-\d{2,5})\b")          # 2026-LY-618
 RE_DATETIME = re.compile(
     r"\b(\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?)\b")
+# Chinese dates from smartsheet exports: 2026年7月29日 (optional 时:分)
+RE_CN_DATETIME = re.compile(
+    r"(?<!\d)(\d{4})年(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2})[:：时](\d{1,2}))?")
 # Month-first with optional time + North-American tz, e.g. 07/24/2026 07:00 MDT
 RE_US_DATETIME = re.compile(
     r"\b(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?"
@@ -114,6 +122,13 @@ def _read_xlsx_openpyxl(data):
     sheets = []
     try:
         for ws in wb.worksheets:
+            # Smartsheet/Tencent-doc exports often declare a bogus <dimension>
+            # (e.g. A1:A1); read-only mode silently truncates to it. Resetting
+            # forces openpyxl to scan the actual cells instead.
+            try:
+                ws.reset_dimensions()
+            except Exception:
+                pass
             rows = []
             for r in ws.iter_rows(values_only=True):
                 rows.append(["" if v is None else v for v in r])
@@ -237,6 +252,15 @@ def to_datetime_text(v):
     m = RE_DATETIME.search(s)
     if m:
         return m.group(1).replace("/", "-")
+    m = RE_CN_DATETIME.search(s)
+    if m:
+        yr, mo, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= day <= 31:
+            if m.group(4) is not None:
+                hh, mi = int(m.group(4)), int(m.group(5))
+                if hh <= 23 and mi <= 59:
+                    return f"{yr:04d}-{mo:02d}-{day:02d} {hh:02d}:{mi:02d}"
+            return f"{yr:04d}-{mo:02d}-{day:02d}"
     m = RE_US_DATETIME.search(s)
     if m:
         mo, day, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
@@ -258,10 +282,17 @@ def to_datetime_text(v):
 # Header detection
 # ---------------------------------------------------------------------------
 
+# Export/bookkeeping headers that must never claim a field (they contain the
+# short alias 时间 but are smartsheet metadata, not shipment data).
+RE_META_HEADER = re.compile(r"^(创建|最后编辑|编辑|更新|修改)(时间|人)$")
+
+
 def _match_field(header_text):
-    """Return (field, alias_len) for the longest alias matching this header."""
+    """Return (field, alias_len) for the longest alias matching this header.
+    Metadata headers (创建时间/最后编辑时间…) never match, no matter which
+    caller asks — they would claim fields via short aliases like 时间."""
     best = (None, 0)
-    if not header_text:
+    if not header_text or RE_META_HEADER.match(header_text):
         return best
     for field, aliases in HEADER_ALIASES.items():
         for a in aliases:
@@ -284,19 +315,21 @@ def _find_header_row(rows, scan=30):
     parse-plan.js uses. A single stray match (like a '客户批次号：X' title cell)
     must not be mistaken for a header row, or every column below it is read
     from the wrong place. Ties break toward the row with more non-empty cells,
-    since a real header spans several columns.
+    since a real header spans several columns. Within a row, the column whose
+    alias match is LONGEST claims the field (派送时间 beats 创建时间's bare
+    时间 hit regardless of column order); ties keep the leftmost column.
     """
     best = (-1, 0, 0, {})  # (row_index, hits, non_empty_cells, mapping)
     for i, row in enumerate(rows[:scan]):
-        mapping, seen = {}, set()
+        mapping, score = {}, {}
         for j, cell in enumerate(row):
             text = as_text(cell)
             if not text or _is_labeled_cell(text):
                 continue
-            field, _score = _match_field(_norm_header(cell))
-            if field and field not in seen:
+            field, s = _match_field(_norm_header(cell))
+            if field and s > score.get(field, 0):
                 mapping[field] = j
-                seen.add(field)
+                score[field] = s
         hits = len(mapping)
         nonempty = sum(1 for c in row if as_text(c))
         if hits > best[1] or (hits == best[1] and hits > 0 and nonempty > best[2]):
@@ -441,7 +474,15 @@ def extract_details(sheets, rt_lower, wh_lower):
                     row_pallet_raw = as_text(row[j])
                     break
             if awb_found:                                   # Layout A
-                pairs = awb_found
+                # Smartsheet layout: the container cell has no embedded -13P;
+                # the row's 板数 column carries the count instead. Fill from
+                # the column ONLY for single-container rows — in a grouped
+                # cell the column holds the ROW total, and handing it to every
+                # suffix-less container would inflate each one's count.
+                col_pallets = (_pallets_from(row_pallet_raw)
+                               if len(awb_found) == 1 else None)
+                pairs = [(cid, p if p is not None else col_pallets)
+                         for cid, p in awb_found]
             elif current_container:                          # Layout B
                 pairs = [(current_container, _pallets_from(row_pallet_raw))]
             else:                                            # headerless fallback
@@ -478,8 +519,14 @@ def extract_details(sheets, rt_lower, wh_lower):
                         isa = m.group(1)
                         break
 
-            appt = to_datetime_text(col("appointment")) if colmap.get("appointment") is not None else None
-            if appt is None:
+            # When an appointment COLUMN is mapped, trust it exclusively: a row
+            # whose 派送/预约时间 is empty means "no appointment yet" (courier /
+            # private rows) — scanning the whole row would grab smartsheet
+            # metadata like 创建时间/最后编辑时间 and invent an appointment.
+            if colmap.get("appointment") is not None:
+                appt = to_datetime_text(col("appointment"))
+            else:
+                appt = None
                 for c in row:
                     d = to_datetime_text(c)
                     if d:

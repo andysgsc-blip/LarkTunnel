@@ -38,6 +38,7 @@ module.exports = {
     '5.3 WBLL-EDM': 'tblacP4Rr6L5AXco', // delivery plans for WBLL (Edmonton)
     '5.4 VAST-VAN-01': 'tblHIdhwKuqvdM7I', // delivery plans for VAST (Vancouver)
     '5.5 GFL-VAN-02': 'tbl2QdSLd53g987f', // delivery plans for GFL (Vancouver)
+    '3.1 测试表': 'tblmAEVldrBdd460', // sandbox — safe playground, NOT production
   },
 
   // ---------------------------------------------------------------------------
